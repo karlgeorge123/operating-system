@@ -1,0 +1,64 @@
+#include "M2.h"
+#include <stdio.h>
+
+int main(int argc, char *argv[]) {
+    if (argc < 4) {
+        fprintf(stderr, "Usage: %s <scheduler> <quantum> <process_file>\n", argv[0]);
+        return 1;
+    }
+
+    choice = atoi(argv[1]);
+    quantum = atoi(argv[2]);
+    const char *process_file = argv[3];
+
+    printf("Starting simulation with scheduler %d, quantum %d, process file %s\n", choice, quantum, process_file);
+    fflush(stdout);
+
+    initializeMemory();
+    initializeMutexes();
+
+    // Load processes from file
+    FILE *fp = fopen(process_file, "r");
+    if (!fp) {
+        fprintf(stderr, "Failed to open process file: %s\n", process_file);
+        return 1;
+    }
+    char filepath[256];
+    int arrival;
+    while (fscanf(fp, "%s %d", filepath, &arrival) == 2) {
+        char dest_name[256];
+        snprintf(dest_name, sizeof(dest_name), "prog_%d.txt", processCount + 1);
+        printf("Loading process: %s, arrival: %d, dest: %s\n", filepath, arrival, dest_name);
+        fflush(stdout);
+        addFileToProjectDirectory(filepath, dest_name);
+        loadProgram(dest_name, arrival);
+    }
+    fclose(fp);
+
+    // Run the appropriate scheduler based on choice
+    stop = false;
+    switch (choice) {
+        case 1:
+            printf("Running FCFS scheduler\n");
+            fflush(stdout);
+            firstComeFirstServe();
+            break;
+        case 2:
+            printf("Running Round Robin scheduler with quantum %d\n", quantum);
+            fflush(stdout);
+            roundRobin(quantum);
+            break;
+        case 3:
+            printf("Running MLFQ scheduler\n");
+            fflush(stdout);
+            multilevelFeedback();
+            break;
+        default:
+            fprintf(stderr, "Invalid scheduler choice: %d\n", choice);
+            return 1;
+    }
+
+    printf("Simulation completed\n");
+    fflush(stdout);
+    return 0;
+}

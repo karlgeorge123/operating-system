@@ -1,0 +1,646 @@
+#include <gtk/gtk.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <fcntl.h>
+#include <signal.h>
+
+// GUI Widgets
+GtkWidget *window;
+GtkWidget *entry_quantum;
+GtkWidget *combo_scheduler;
+GtkWidget *entry_filepath;
+GtkWidget *entry_arrival;
+GtkTextBuffer *output_buffer;
+GtkWidget *label_overview;
+GtkWidget *label_total_processes;
+GtkWidget *label_clock_cycle;
+GtkWidget *label_active_scheduler;
+GtkTextBuffer *process_list_buffer;
+GtkWidget *text_view_instruction;
+GtkTextBuffer *instruction_buffer;
+GtkWidget *text_view_mutexes;
+GtkWidget *text_view_blocked;
+GtkTextBuffer *buffer_mutexes;
+GtkTextBuffer *buffer_blocked;
+GtkWidget *text_view_queues;
+GtkTextBuffer *queue_buffer;
+GtkWidget *output_text_view;
+GtkWidget *cycle_log_view;
+GtkTextBuffer *cycle_log_buffer;
+GtkWidget *input_entry;
+
+// Simulation process and pipes
+pid_t sim_pid = -1;
+int output_pipe[2] = {-1, -1};
+int input_pipe[2] = {-1, -1};
+
+// Process list for simulation
+typedef struct {
+    char filepath[256];
+    int arrival_time;
+} ProcessInfo;
+
+ProcessInfo processes[10];
+int process_count = 0;
+
+// Read file content for instructions display
+char *read_file_content(const char *filepath) {
+    if (!filepath) return NULL;
+    FILE *fp = fopen(filepath, "r");
+    if (!fp) return NULL;
+
+    fseek(fp, 0, SEEK_END);
+    long length = ftell(fp);
+    rewind(fp);
+
+    char *buffer = malloc(length + 1);
+    if (!buffer) {
+        fclose(fp);
+        return NULL;
+    }
+
+    fread(buffer, 1, length, fp);
+    buffer[length] = '\0';
+    fclose(fp);
+    return buffer;
+}
+
+// Display instructions from file
+void on_display_instructions_clicked(GtkButton *button, gpointer user_data) {
+    GtkEntry *entry_filepath = GTK_ENTRY(user_data);
+    if (!entry_filepath) return;
+    const char *filepath = gtk_entry_get_text(entry_filepath);
+    if (!filepath || strlen(filepath) == 0) {
+        gtk_text_buffer_set_text(instruction_buffer, "No file specified.", -1);
+        return;
+    }
+
+    char *content = read_file_content(filepath);
+    if (content) {
+        gtk_text_buffer_set_text(instruction_buffer, content, -1);
+        free(content);
+    } else {
+        gtk_text_buffer_set_text(instruction_buffer, "Failed to load file.", -1);
+    }
+}
+
+// Add process to list
+void on_load_program_clicked(GtkWidget *widget, gpointer user_data) {
+    const char *filepath = gtk_entry_get_text(GTK_ENTRY(entry_filepath));
+    const char *arrival_str = gtk_entry_get_text(GTK_ENTRY(entry_arrival));
+    if (!filepath || !arrival_str || strlen(filepath) == 0) {
+        gtk_label_set_text(GTK_LABEL(label_overview), "Invalid file path or arrival time");
+        return;
+    }
+
+    int arrival = atoi(arrival_str);
+    if (arrival < 0) {
+        gtk_label_set_text(GTK_LABEL(label_overview), "Invalid arrival time");
+        return;
+    }
+
+    if (process_count >= 10) {
+        gtk_label_set_text(GTK_LABEL(label_overview), "Maximum process limit reached");
+        return;
+    }
+
+    strncpy(processes[process_count].filepath, filepath, 255);
+    processes[process_count].filepath[255] = '\0';
+    processes[process_count].arrival_time = arrival;
+    process_count++;
+
+    char total_str[50];
+    snprintf(total_str, sizeof(total_str), "Total Processes: %d", process_count);
+    gtk_label_set_text(GTK_LABEL(label_total_processes), total_str);
+
+    gtk_label_set_text(GTK_LABEL(label_overview), "Process added");
+}
+
+// Clear output buffer
+void on_clear_output_clicked(GtkButton *button, gpointer user_data) {
+    gtk_text_buffer_set_text(output_buffer, "", -1);
+    gtk_label_set_text(GTK_LABEL(label_overview), "Output cleared");
+}
+
+// Reset simulation
+void on_reset_simulation_clicked(GtkButton *button, gpointer user_data) {
+    if (sim_pid != -1) {
+        kill(sim_pid, SIGTERM);
+        waitpid(sim_pid, NULL, 0);
+        sim_pid = -1;
+    }
+    process_count = 0;
+    gtk_text_buffer_set_text(process_list_buffer, "", -1);
+    gtk_text_buffer_set_text(queue_buffer, "", -1);
+    gtk_text_buffer_set_text(buffer_mutexes, "", -1);
+    gtk_text_buffer_set_text(buffer_blocked, "", -1);
+    gtk_text_buffer_set_text(instruction_buffer, "", -1);
+    gtk_text_buffer_set_text(output_buffer, "", -1);
+    gtk_text_buffer_set_text(cycle_log_buffer, "", -1);
+    gtk_label_set_text(GTK_LABEL(label_total_processes), "Total Processes: 0");
+    gtk_label_set_text(GTK_LABEL(label_clock_cycle), "Clock Cycle: 0");
+    gtk_label_set_text(GTK_LABEL(label_active_scheduler), "Scheduler: None");
+    gtk_label_set_text(GTK_LABEL(label_overview), "Simulation reset");
+}
+
+// Update text buffer with simulation output
+static gboolean update_text_buffer(GIOChannel *channel, GIOCondition condition, gpointer user_data) {
+    if (condition & G_IO_HUP) {
+        g_io_channel_unref(channel);
+        gtk_label_set_text(GTK_LABEL(label_overview), "Simulation completed.");
+        if (sim_pid != -1) {
+            waitpid(sim_pid, NULL, 0);
+            sim_pid = -1;
+        }
+        return G_SOURCE_REMOVE;
+    }
+
+    GString *cycle_log = g_string_new("");
+    GString *mutex_str = g_string_new("");
+    GString *queue_str = g_string_new("");
+    GString *blocked_str = g_string_new("");
+    GString *process_list_str = g_string_new("");
+    gboolean in_process_list = FALSE;
+    gboolean in_mutex = FALSE;
+    int mutex_lines = 0;
+
+    while (TRUE) {
+        gchar *line = NULL;
+        gsize length, terminator_pos;
+        GError *error = NULL;
+        GIOStatus status = g_io_channel_read_line(channel, &line, &length, &terminator_pos, &error);
+
+        if (status == G_IO_STATUS_EOF) {
+            if (line) g_free(line);
+            break;
+        }
+        if (status == G_IO_STATUS_ERROR) {
+            g_warning("Error reading pipe: %s", error ? error->message : "Unknown error");
+            if (error) g_error_free(error);
+            if (line) g_free(line);
+            break;
+        }
+        if (status == G_IO_STATUS_AGAIN) {
+            // No data available yet, continue polling
+            if (line) g_free(line);
+            break;
+        }
+
+        if (!line) {
+            g_warning("Null line received from pipe, status: %d", status);
+            continue;
+        }
+
+        // Remove newline character
+        if (terminator_pos < length) {
+            line[terminator_pos] = '\0';
+        }
+
+        // Validate and sanitize line
+        if (!g_utf8_validate(line, -1, NULL)) {
+            g_warning("Invalid UTF-8 in line: %s", line);
+            // Replace non-UTF-8 with a placeholder
+            gsize i;
+            for (i = 0; line[i]; i++) {
+                if (!g_utf8_validate(line + i, 1, NULL)) {
+                    line[i] = '?';
+                }
+            }
+            // Re-check to ensure it's now valid
+            if (!g_utf8_validate(line, -1, NULL)) {
+                g_warning("Skipping line after sanitization failure: %s", line);
+                g_free(line);
+                continue;
+            }
+        }
+
+        // Check for cycle log
+        if (g_str_has_prefix(line, "Cycle ")) {
+            g_string_append(cycle_log, line);
+            g_string_append(cycle_log, "\n");
+            int cycle_num;
+            if (sscanf(line, "Cycle %d:", &cycle_num) == 1) {
+                char cycle_str[50];
+                snprintf(cycle_str, sizeof(cycle_str), "Clock Cycle: %d", cycle_num);
+                gtk_label_set_text(GTK_LABEL(label_clock_cycle), cycle_str);
+            }
+        }
+
+        // Check for process list
+        if (g_str_has_prefix(line, "process ")) {
+            in_process_list = TRUE;
+            g_string_append(process_list_str, line);
+            g_string_append(process_list_str, "\n");
+        } else if (in_process_list) {
+            g_string_append(process_list_str, line);
+            g_string_append(process_list_str, "\n");
+            if (strstr(line, "--------")) {
+                in_process_list = FALSE;
+                gtk_text_buffer_set_text(process_list_buffer, process_list_str->str, -1);
+                g_string_truncate(process_list_str, 0);
+            }
+        }
+
+        // Check for mutexes
+        if (g_str_has_prefix(line, "name:")) {
+            in_mutex = TRUE;
+            mutex_lines = 0;
+            g_string_append(mutex_str, line);
+            g_string_append(mutex_str, "\n");
+        } else if (in_mutex && mutex_lines < 3) {
+            g_string_append(mutex_str, line);
+            g_string_append(mutex_str, "\n");
+            mutex_lines++;
+            if (mutex_lines == 3) {
+                in_mutex = FALSE;
+                gtk_text_buffer_set_text(buffer_mutexes, mutex_str->str, -1);
+                g_string_truncate(mutex_str, 0);
+            }
+        }
+
+        // Check for queues
+        if (g_str_has_prefix(line, "ready queue(lvl") || g_str_has_prefix(line, "blocked queue:")) {
+            g_string_append(queue_str, line);
+            g_string_append(queue_str, "\n");
+            gtk_text_buffer_set_text(queue_buffer, queue_str->str, -1);
+        }
+
+        // Check for blocked
+        if (g_str_has_prefix(line, "blocked queue:") || strstr(line, " is blocked")) {
+            g_string_append(blocked_str, line);
+            g_string_append(blocked_str, "\n");
+            gtk_text_buffer_set_text(buffer_blocked, blocked_str->str, -1);
+        }
+
+        // Append to output buffer
+        GtkTextIter end_iter;
+        gtk_text_buffer_get_end_iter(output_buffer, &end_iter);
+        gtk_text_buffer_insert(output_buffer, &end_iter, line, -1);
+        gtk_text_buffer_insert(output_buffer, &end_iter, "\n", -1);
+
+        g_free(line);
+    }
+
+    gtk_text_buffer_set_text(cycle_log_buffer, cycle_log->str, -1);
+    g_string_free(cycle_log, TRUE);
+    g_string_free(mutex_str, TRUE);
+    g_string_free(queue_str, TRUE);
+    g_string_free(blocked_str, TRUE);
+    g_string_free(process_list_str, TRUE);
+
+    // Scroll to the end of output_buffer
+    GtkTextIter end_iter;
+    gtk_text_buffer_get_end_iter(output_buffer, &end_iter);
+    GtkTextMark *mark = gtk_text_buffer_create_mark(output_buffer, NULL, &end_iter, FALSE);
+    gtk_text_view_scroll_to_mark(GTK_TEXT_VIEW(output_text_view), mark, 0.0, FALSE, 0.0, 0.0);
+    gtk_text_buffer_delete_mark(output_buffer, mark);
+
+    return G_SOURCE_CONTINUE;
+}
+
+// Handle input submission
+void on_submit_input_clicked(GtkWidget *widget, gpointer data) {
+    const char *input = gtk_entry_get_text(GTK_ENTRY(input_entry));
+    if (input && input_pipe[1] != -1) {
+        write(input_pipe[1], input, strlen(input));
+        write(input_pipe[1], "\n", 1);
+        fsync(input_pipe[1]); // Ensure input is sent immediately
+        gtk_entry_set_text(GTK_ENTRY(input_entry), "");
+    }
+}
+
+// Pause simulation
+void on_pause_clicked(GtkWidget *widget, gpointer data) {
+    if (sim_pid != -1) {
+        kill(sim_pid, SIGSTOP);
+        gtk_label_set_text(GTK_LABEL(label_overview), "Simulation paused");
+    }
+}
+
+// Resume simulation
+void on_resume_clicked(GtkWidget *widget, gpointer data) {
+    if (sim_pid != -1) {
+        kill(sim_pid, SIGCONT);
+        gtk_label_set_text(GTK_LABEL(label_overview), "Simulation resumed");
+    }
+}
+
+// Step simulation
+void on_step_clicked(GtkWidget *widget, gpointer data) {
+    if (sim_pid != -1) {
+        kill(sim_pid, SIGCONT);
+        usleep(100000); // Brief resume to allow one cycle
+        kill(sim_pid, SIGSTOP);
+        gtk_label_set_text(GTK_LABEL(label_overview), "Simulation stepped");
+    }
+}
+
+// Launch simulation
+void launch_m2(GtkButton *button, gpointer user_data) {
+    const char *scheduler = (const char *)user_data;
+    if (!scheduler) {
+        gtk_label_set_text(GTK_LABEL(label_overview), "No scheduler selected");
+        return;
+    }
+
+    int scheduler_num = 0;
+    if (strcmp(scheduler, "FCFS") == 0) scheduler_num = 1;
+    else if (strcmp(scheduler, "RR") == 0) scheduler_num = 2;
+    else if (strcmp(scheduler, "MLFQ") == 0) scheduler_num = 3;
+    else {
+        gtk_label_set_text(GTK_LABEL(label_overview), "Invalid scheduler selected");
+        return;
+    }
+
+    const char *quantum_str = gtk_entry_get_text(GTK_ENTRY(entry_quantum));
+    int quantum = atoi(quantum_str);
+    if (quantum <= 0 && scheduler_num == 2) {
+        gtk_label_set_text(GTK_LABEL(label_overview), "Invalid quantum value");
+        return;
+    }
+
+    // Create pipes
+    if (pipe(output_pipe) == -1 || pipe(input_pipe) == -1) {
+        gtk_label_set_text(GTK_LABEL(label_overview), "Failed to create pipes");
+        return;
+    }
+    fcntl(output_pipe[0], F_SETFL, O_NONBLOCK);
+
+    // Fork simulation process
+    sim_pid = fork();
+    if (sim_pid < 0) {
+        gtk_label_set_text(GTK_LABEL(label_overview), "Failed to fork");
+        close(output_pipe[0]);
+        close(output_pipe[1]);
+        close(input_pipe[0]);
+        close(input_pipe[1]);
+        return;
+    } else if (sim_pid == 0) {
+        // Child process: redirect I/O and exec simulation
+        close(output_pipe[0]);
+        close(input_pipe[1]);
+        dup2(input_pipe[0], STDIN_FILENO);
+        dup2(output_pipe[1], STDOUT_FILENO);
+        close(input_pipe[0]);
+        close(output_pipe[1]);
+
+        // Write process info to temporary file
+        FILE *temp = fopen("/tmp/m2_processes.txt", "w");
+        if (temp) {
+            for (int i = 0; i < process_count; i++) {
+                fprintf(temp, "%s %d\n", processes[i].filepath, processes[i].arrival_time);
+            }
+            fclose(temp);
+        }
+
+        // Prepare arguments
+        char scheduler_arg[10];
+        snprintf(scheduler_arg, sizeof(scheduler_arg), "%d", scheduler_num);
+        char quantum_arg[10];
+        snprintf(quantum_arg, sizeof(quantum_arg), "%d", quantum);
+
+        execl("./m2_simulation", "./m2_simulation", scheduler_arg, quantum_arg, "/tmp/m2_processes.txt", NULL);
+        perror("execl failed");
+        exit(1);
+    } else {
+        // Parent process: set up GUI
+        close(output_pipe[1]);
+        close(input_pipe[0]);
+
+        GIOChannel *channel = g_io_channel_unix_new(output_pipe[0]);
+        g_io_channel_set_encoding(channel, NULL, NULL);
+        g_io_add_watch(channel, G_IO_IN | G_IO_HUP, update_text_buffer, NULL);
+
+        char scheduler_label[50];
+        snprintf(scheduler_label, sizeof(scheduler_label), "Scheduler: %s", scheduler);
+        gtk_label_set_text(GTK_LABEL(label_active_scheduler), scheduler_label);
+        gtk_label_set_text(GTK_LABEL(label_overview), "Simulation started");
+    }
+}
+
+// Run button callback
+void on_run_button_clicked(GtkWidget *widget, gpointer data) {
+    const char *scheduler = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(combo_scheduler));
+    if (!scheduler) {
+        gtk_label_set_text(GTK_LABEL(label_overview), "No scheduler selected");
+        return;
+    }
+    launch_m2(NULL, (gpointer)scheduler);
+}
+
+// Create GUI
+void create_gui() {
+    gtk_init(NULL, NULL);
+
+    window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_window_set_title(GTK_WINDOW(window), "M2 Scheduler GUI");
+    gtk_window_set_default_size(GTK_WINDOW(window), 1000, 800);
+    gtk_container_set_border_width(GTK_CONTAINER(window), 10);
+    g_signal_connect(window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
+
+    GtkWidget *hbox_main = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    gtk_container_add(GTK_CONTAINER(window), hbox_main);
+
+    GtkWidget *vbox_left = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_box_pack_start(GTK_BOX(hbox_main), vbox_left, FALSE, FALSE, 5);
+
+    GtkWidget *vbox_right = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_box_pack_start(GTK_BOX(hbox_main), vbox_right, TRUE, TRUE, 5);
+
+    // Left: Control Panel
+    GtkWidget *frame_controls = gtk_frame_new("Control Panel");
+    gtk_box_pack_start(GTK_BOX(vbox_left), frame_controls, FALSE, FALSE, 0);
+    GtkWidget *vbox_controls = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
+    gtk_container_add(GTK_CONTAINER(frame_controls), vbox_controls);
+
+    gtk_box_pack_start(GTK_BOX(vbox_controls), gtk_label_new("Select Scheduler:"), FALSE, FALSE, 0);
+    combo_scheduler = gtk_combo_box_text_new();
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(combo_scheduler), "FCFS");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(combo_scheduler), "RR");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(combo_scheduler), "MLFQ");
+    gtk_combo_box_set_active(GTK_COMBO_BOX(combo_scheduler), 0);
+    gtk_box_pack_start(GTK_BOX(vbox_controls), combo_scheduler, FALSE, FALSE, 0);
+
+    gtk_box_pack_start(GTK_BOX(vbox_controls), gtk_label_new("Quantum (for Round Robin):"), FALSE, FALSE, 0);
+    entry_quantum = gtk_entry_new();
+    gtk_entry_set_width_chars(GTK_ENTRY(entry_quantum), 10);
+    gtk_box_pack_start(GTK_BOX(vbox_controls), entry_quantum, FALSE, FALSE, 0);
+
+    GtkWidget *control_btn_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    gtk_box_pack_start(GTK_BOX(vbox_controls), control_btn_box, FALSE, FALSE, 5);
+    GtkWidget *run_button = gtk_button_new_with_label("Run Simulation");
+    g_signal_connect(run_button, "clicked", G_CALLBACK(on_run_button_clicked), NULL);
+    gtk_box_pack_start(GTK_BOX(control_btn_box), run_button, TRUE, TRUE, 0);
+    GtkWidget *pause_button = gtk_button_new_with_label("Pause");
+    g_signal_connect(pause_button, "clicked", G_CALLBACK(on_pause_clicked), NULL);
+    gtk_box_pack_start(GTK_BOX(control_btn_box), pause_button, TRUE, TRUE, 0);
+    GtkWidget *resume_button = gtk_button_new_with_label("Resume");
+    g_signal_connect(resume_button, "clicked", G_CALLBACK(on_resume_clicked), NULL);
+    gtk_box_pack_start(GTK_BOX(control_btn_box), resume_button, TRUE, TRUE, 0);
+    GtkWidget *step_button = gtk_button_new_with_label("Step");
+    g_signal_connect(step_button, "clicked", G_CALLBACK(on_step_clicked), NULL);
+    gtk_box_pack_start(GTK_BOX(control_btn_box), step_button, TRUE, TRUE, 0);
+    GtkWidget *reset_button = gtk_button_new_with_label("Reset Simulation");
+    g_signal_connect(reset_button, "clicked", G_CALLBACK(on_reset_simulation_clicked), NULL);
+    gtk_box_pack_start(GTK_BOX(control_btn_box), reset_button, TRUE, TRUE, 0);
+
+    // Process Addition
+    GtkWidget *frame_add_process = gtk_frame_new("Add Process");
+    gtk_box_pack_start(GTK_BOX(vbox_left), frame_add_process, FALSE, FALSE, 10);
+    GtkWidget *add_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
+    gtk_container_add(GTK_CONTAINER(frame_add_process), add_box);
+
+    gtk_box_pack_start(GTK_BOX(add_box), gtk_label_new("Program File Path:"), FALSE, FALSE, 0);
+    entry_filepath = gtk_entry_new();
+    gtk_entry_set_width_chars(GTK_ENTRY(entry_filepath), 30);
+    gtk_box_pack_start(GTK_BOX(add_box), entry_filepath, FALSE, FALSE, 0);
+
+    gtk_box_pack_start(GTK_BOX(add_box), gtk_label_new("Arrival Time:"), FALSE, FALSE, 0);
+    entry_arrival = gtk_entry_new();
+    gtk_entry_set_width_chars(GTK_ENTRY(entry_arrival), 10);
+    gtk_box_pack_start(GTK_BOX(add_box), entry_arrival, FALSE, FALSE, 0);
+
+    GtkWidget *add_btn_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    gtk_box_pack_start(GTK_BOX(add_box), add_btn_box, FALSE, FALSE, 5);
+    GtkWidget *btn_display = gtk_button_new_with_label("Display Instructions");
+    g_signal_connect(btn_display, "clicked", G_CALLBACK(on_display_instructions_clicked), entry_filepath);
+    gtk_box_pack_start(GTK_BOX(add_btn_box), btn_display, TRUE, TRUE, 0);
+    GtkWidget *btn_load = gtk_button_new_with_label("Add Process");
+    g_signal_connect(btn_load, "clicked", G_CALLBACK(on_load_program_clicked), NULL);
+    gtk_box_pack_start(GTK_BOX(add_btn_box), btn_load, TRUE, TRUE, 0);
+
+    // Right: Dashboard
+    GtkWidget *frame_dashboard = gtk_frame_new("Dashboard");
+    gtk_box_pack_start(GTK_BOX(vbox_right), frame_dashboard, FALSE, FALSE, 0);
+    GtkWidget *dashboard_grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(dashboard_grid), 5);
+    gtk_grid_set_column_spacing(GTK_GRID(dashboard_grid), 20);
+    gtk_container_add(GTK_CONTAINER(frame_dashboard), dashboard_grid);
+
+    label_total_processes = gtk_label_new("Total Processes: 0");
+    label_clock_cycle = gtk_label_new("Clock Cycle: 0");
+    label_active_scheduler = gtk_label_new("Scheduler: None");
+    gtk_grid_attach(GTK_GRID(dashboard_grid), label_total_processes, 0, 0, 1, 1);
+    gtk_grid_attach(GTK_GRID(dashboard_grid), label_clock_cycle, 1, 0, 1, 1);
+    gtk_grid_attach(GTK_GRID(dashboard_grid), label_active_scheduler, 2, 0, 1, 1);
+
+    // Process List
+    GtkWidget *frame_process_list = gtk_frame_new("Process List");
+    gtk_box_pack_start(GTK_BOX(vbox_right), frame_process_list, TRUE, TRUE, 5);
+    GtkWidget *scroll_process = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll_process), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_size_request(scroll_process, -1, 150);
+    GtkWidget *text_view_process_list = gtk_text_view_new();
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(text_view_process_list), FALSE);
+    process_list_buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(text_view_process_list));
+    gtk_container_add(GTK_CONTAINER(scroll_process), text_view_process_list);
+    gtk_container_add(GTK_CONTAINER(frame_process_list), scroll_process);
+
+    // Queue Overview
+    GtkWidget *frame_queues = gtk_frame_new("Queue Overview");
+    gtk_box_pack_start(GTK_BOX(vbox_right), frame_queues, TRUE, TRUE, 5);
+    GtkWidget *scroll_queues = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll_queues), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_size_request(scroll_queues, -1, 100);
+    text_view_queues = gtk_text_view_new();
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(text_view_queues), FALSE);
+    queue_buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(text_view_queues));
+    gtk_container_add(GTK_CONTAINER(scroll_queues), text_view_queues);
+    gtk_container_add(GTK_CONTAINER(frame_queues), scroll_queues);
+
+    // Resource Management
+    GtkWidget *frame_resources = gtk_frame_new("Resource Management");
+    gtk_box_pack_start(GTK_BOX(vbox_right), frame_resources, TRUE, TRUE, 5);
+    GtkWidget *resource_grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(resource_grid), 10);
+    gtk_grid_set_column_spacing(GTK_GRID(resource_grid), 20);
+    gtk_container_add(GTK_CONTAINER(frame_resources), resource_grid);
+
+    GtkWidget *label_mutex = gtk_label_new("Mutexes:");
+    gtk_grid_attach(GTK_GRID(resource_grid), label_mutex, 0, 0, 1, 1);
+    GtkWidget *scroll_mutex = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll_mutex), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_size_request(scroll_mutex, 200, 100);
+    text_view_mutexes = gtk_text_view_new();
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(text_view_mutexes), FALSE);
+    buffer_mutexes = gtk_text_view_get_buffer(GTK_TEXT_VIEW(text_view_mutexes));
+    gtk_container_add(GTK_CONTAINER(scroll_mutex), text_view_mutexes);
+    gtk_grid_attach(GTK_GRID(resource_grid), scroll_mutex, 0, 1, 1, 1);
+
+    GtkWidget *label_blocked = gtk_label_new("Blocked Queue:");
+    gtk_grid_attach(GTK_GRID(resource_grid), label_blocked, 1, 0, 1, 1);
+    GtkWidget *scroll_blocked = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll_blocked), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_size_request(scroll_blocked, 200, 100);
+    text_view_blocked = gtk_text_view_new();
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(text_view_blocked), FALSE);
+    buffer_blocked = gtk_text_view_get_buffer(GTK_TEXT_VIEW(text_view_blocked));
+    gtk_container_add(GTK_CONTAINER(scroll_blocked), text_view_blocked);
+    gtk_grid_attach(GTK_GRID(resource_grid), scroll_blocked, 1, 1, 1, 1);
+
+    // Instructions Display
+    GtkWidget *frame_instr = gtk_frame_new("Instructions");
+    gtk_box_pack_start(GTK_BOX(vbox_right), frame_instr, TRUE, TRUE, 5);
+    GtkWidget *scroll_instr = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll_instr), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_size_request(scroll_instr, -1, 100);
+    text_view_instruction = gtk_text_view_new();
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(text_view_instruction), FALSE);
+    instruction_buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(text_view_instruction));
+    gtk_container_add(GTK_CONTAINER(scroll_instr), text_view_instruction);
+    gtk_container_add(GTK_CONTAINER(frame_instr), scroll_instr);
+
+    // Cycle Log
+    GtkWidget *frame_cycle_log = gtk_frame_new("Cycle Log");
+    gtk_box_pack_start(GTK_BOX(vbox_right), frame_cycle_log, TRUE, TRUE, 5);
+    GtkWidget *scroll_cycle_log = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll_cycle_log), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_size_request(scroll_cycle_log, -1, 100);
+    cycle_log_view = gtk_text_view_new();
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(cycle_log_view), FALSE);
+    cycle_log_buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(cycle_log_view));
+    gtk_container_add(GTK_CONTAINER(scroll_cycle_log), cycle_log_view);
+    gtk_container_add(GTK_CONTAINER(frame_cycle_log), scroll_cycle_log);
+
+    // Output Console
+    label_overview = gtk_label_new("Simulation Overview");
+    gtk_box_pack_start(GTK_BOX(vbox_right), label_overview, FALSE, FALSE, 0);
+    GtkWidget *scroll_output = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll_output), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_size_request(scroll_output, -1, 200);
+    output_text_view = gtk_text_view_new();
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(output_text_view), FALSE);
+    gtk_container_add(GTK_CONTAINER(scroll_output), output_text_view);
+    gtk_box_pack_start(GTK_BOX(vbox_right), scroll_output, TRUE, TRUE, 0);
+    output_buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(output_text_view));
+
+    // Input Entry
+    GtkWidget *input_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
+    gtk_box_pack_start(GTK_BOX(vbox_right), input_box, FALSE, FALSE, 5);
+    GtkWidget *input_label = gtk_label_new("Input:");
+    gtk_box_pack_start(GTK_BOX(input_box), input_label, FALSE, FALSE, 5);
+    input_entry = gtk_entry_new();
+    gtk_entry_set_width_chars(GTK_ENTRY(input_entry), 30);
+    gtk_box_pack_start(GTK_BOX(input_box), input_entry, TRUE, TRUE, 5);
+    GtkWidget *submit_input_button = gtk_button_new_with_label("Submit Input");
+    g_signal_connect(submit_input_button, "clicked", G_CALLBACK(on_submit_input_clicked), NULL);
+    gtk_box_pack_start(GTK_BOX(input_box), submit_input_button, FALSE, FALSE, 5);
+
+    // Output Control Buttons
+    GtkWidget *output_btn_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    gtk_box_pack_start(GTK_BOX(vbox_right), output_btn_box, FALSE, FALSE, 5);
+    GtkWidget *clear_button = gtk_button_new_with_label("Clear Output");
+    g_signal_connect(clear_button, "clicked", G_CALLBACK(on_clear_output_clicked), NULL);
+    gtk_box_pack_start(GTK_BOX(output_btn_box), clear_button, TRUE, TRUE, 0);
+
+    gtk_widget_show_all(window);
+    gtk_main();
+}
+
+int main(int argc, char *argv[]) {
+    create_gui();
+    return 0;
+}

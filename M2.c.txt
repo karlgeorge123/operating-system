@@ -1,0 +1,1781 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdbool.h>
+#include <ctype.h>
+#include <unistd.h>
+#include <limits.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <limits.h>  // for PATH_MAX
+#include <unistd.h>  // for getcwd
+#include <linux/limits.h>
+
+
+#define MEMORY_SIZE 60
+#define MAX_PROCESSES 6
+#define MAX_INSTR_PER_PROC 20
+#define MAX_QUEUE 10
+#define VARS_PER_PROC 3
+#define PCB_SIZE 5
+#define MUTEX_COUNT 3
+int current_clock_cycles=0;
+int total_no_of_procees=0;
+bool stop=true;
+
+// ======= Memory Word Struct =======
+typedef struct {
+    char variableName[20];
+    char variableValue[50];
+} MemoryWord;
+
+MemoryWord memory[MEMORY_SIZE];
+
+// ======= Process Control Block =======
+typedef struct {
+    int pid;
+    char state[12];       // New, Ready, Running, Blocked, Terminated
+    int priority;
+    int pc;               // Program counter
+    int memStart;
+    int memEnd;
+    int arrivalTime;
+    bool created;
+    int latestLevel;     //MLFQ
+    int hasArrived;
+}PCB;
+
+PCB processTable[MAX_PROCESSES];
+int processCount = 0;
+//int processes[MAX_PROCESSES];
+
+// ======= Mutex Struct =======
+typedef struct {
+    char name[20];
+    bool locked;
+    int ownerPid;
+    int queue[MAX_QUEUE];
+    int front;
+    int rear;
+} Mutex;
+
+Mutex mutexes[MUTEX_COUNT];
+int choice;
+// ======= Ready & Blocked Queues =======
+int readyQueue[MAX_QUEUE];
+int readyQueue2[MAX_QUEUE];
+int readyQueue3[MAX_QUEUE];
+int readyQueue4[MAX_QUEUE];
+
+
+int  rqRear2 = 0, rqRear3 = 0, rqRear4 = 0;
+int rqFront2 = 0,rqFront3=0,rqFront4=0;
+
+int rqFront = 0, rqRear = 0;
+int blockedQueue[MAX_QUEUE];
+int bqFront =0,bqRear=0;
+
+
+
+#define MUTEX_OUTPUT 0
+#define MUTEX_INPUT 1
+#define MUTEX_FILE 2
+
+#define MAX_LEVELS 4
+
+int totalExecutedCycles = 0; // Total cycles used across all processes
+
+
+
+//process list erga3laha ba3den
+void processList(){
+    if(processCount>0){
+    int tmp=processCount;
+    for(int i=0;i<tmp;i++){
+        PCB* p = &processTable[i];
+        printf("process %d\n",p->pid);
+        printf("state %s\n",p->state);
+        printf("current priority %d\n",p->priority);
+        printf("memory start %d\n",p->memStart);
+        printf("memory end %d\n",p->memEnd);
+        printf("PC %d\n",p->pc);
+        printf("--------\n");
+    }}
+}
+void displayMutex(){
+    int i=0;
+    int j=0;
+    char message[20];
+    for(int i=0;i<MUTEX_COUNT;i++){
+        printf("name:%s\n",mutexes[i].name);
+        if(mutexes[i].locked==0)
+          strcpy(message,"No");
+        else
+          strcpy(message,"yes");
+        printf("locked:%s\n",message);
+        printf("current owner:%d\n",mutexes[i].ownerPid);
+        j=mutexes[i].front;
+        printf("Queue:");
+        for(;j<mutexes[i].rear;j++){
+        printf("pid:%d,",mutexes[i].ownerPid);
+    }
+    printf("\n");
+    }
+}
+
+//inc
+/*void inc(){
+    int tmp=processCount;
+    for(int i=0;i<tmp;i++){
+        PCB* p = &processTable[i];
+        p->priority+=1;
+    }
+     processList();
+}*/
+//overview section
+void overviewSection(){
+    printf("total number of processes %d \n",processCount);
+    switch(choice){
+        case 1:printf("active scheduling algorithm:FIFO\n");break;
+        case 2:printf("active scheduling algorithm:round robin\n");break;
+        case 3:printf("active scheduling algorithm:MLFQ\n");break;
+        default:printf("active scheduling algorithm:\n");
+    }
+    printf("current clock cycle:%d\n",current_clock_cycles);
+}
+//initialize ProcessTable
+
+
+//start simulation
+//Queue section
+void QueueSection(){
+    int i=0;
+    printf("ready queue(lvl1):");
+    i=rqFront;
+    for(;i<rqRear;i++){
+        printf("pid:%d,",readyQueue[i]);
+    }
+    printf("\nready queue(lvl2):");
+    i=rqFront2;
+    for(;i<rqRear2;i++){
+        printf("pid:%d,",readyQueue2[i]);
+    }
+    printf("\nready queue(lvl3):");
+    i=rqFront3;
+    for(;i<rqRear3;i++){
+        printf("pid:%d,",readyQueue3[i]);
+    }
+    printf("\nready queue(lvl4):");
+    i=rqFront4;
+    for(;i<rqRear4;i++){
+        printf("pid:%d,",readyQueue4[i]);
+    }
+    printf("\nblocked queue:");
+    i=bqFront;
+    for(;i<bqRear;i++){
+        printf("pid:%d,",blockedQueue[i]);
+    }
+}
+
+
+
+//displaymemory
+void displayMemory(){
+    for (int i = 0; i < MEMORY_SIZE; i++) {
+        printf("%s",memory[i].variableName);
+        printf("%s",memory[i].variableValue);
+    }
+}
+void blockedMessage(){
+
+}
+
+// ======= Queue Helpers =======
+void enqueue(int* queue, int* rear, int pid) {
+    queue[*rear % MAX_QUEUE] = pid;
+    (*rear)++;
+    QueueSection();
+}
+
+int dequeue(int* queue, int* front, int* rear) {
+    if (*front == *rear) return -1;
+    int pid = queue[*front % MAX_QUEUE];
+    (*front)++;
+    QueueSection();
+    return pid;
+
+}
+//=====setters and getters to and from memory
+void setMemory(int index, const char* name, const char* value) {
+    strcpy(memory[index].variableName, name);
+    strcpy(memory[index].variableValue, value);
+    ///displayMemory();
+}
+
+int findVariable(int start, int end, const char* name) {
+    for (int i = start; i <= end; i++) {
+        if (strcmp(memory[i].variableName, name) == 0) return i;
+    }
+    return -1;
+}
+
+// ======= Initialization =======
+void initializeMemory() {
+    for (int i = 0; i < MEMORY_SIZE; i++) {
+        strcpy(memory[i].variableName, "");
+        strcpy(memory[i].variableValue, "");
+    }
+    //displayMemory();
+}
+
+void initializeMutexes() {
+    strcpy(mutexes[MUTEX_OUTPUT].name, "userOutput");
+    strcpy(mutexes[MUTEX_INPUT].name, "userInput");
+    strcpy(mutexes[MUTEX_FILE].name,   "file");
+    for (int i = 0; i < MUTEX_COUNT; i++) {
+        mutexes[i].locked = false;
+        mutexes[i].ownerPid = -1;
+        mutexes[i].front = mutexes[i].rear = 0;
+    }
+    //displayMutex();
+}
+
+int getMutexIndex(const char* name) {
+    for (int i = 0; i < MUTEX_COUNT; i++) {
+        if (strcmp(name, mutexes[i].name) == 0) return i;
+    }
+    return -1;
+}
+
+void semWait(int pid, const char* resource) {
+    int m = getMutexIndex(resource);
+    if (m < 0) return;
+    if (!mutexes[m].locked) {
+        mutexes[m].locked = true;
+        mutexes[m].ownerPid = pid;
+    } else {
+        enqueue(mutexes[m].queue, &mutexes[m].rear, pid);
+        enqueue(blockedQueue,&bqRear, pid);
+        strcpy(processTable[pid].state, "Blocked");
+        printf("process %d is blocked",pid);//blocked message
+        int index=findVariable(processTable[pid].memStart,processTable[pid].memEnd,"State");
+        setMemory(index,"State","Blocked");
+        //QueueSection();
+        //displayMemory();
+        ///processList();
+        }
+        ///displayMutex();
+    }
+
+void semSignal(int pid, const char* resource) {
+    /*int m = getMutexIndex(resource);
+    if (m < 0 || mutexes[m].ownerPid != pid) return;
+    int nextPid = dequeue(mutexes[m].queue, &mutexes[m].front, &mutexes[m].rear);
+    dequeue(blockedQueue,&bqFront,&bqRear);
+    
+    if (nextPid >= 0) {
+        mutexes[m].ownerPid = nextPid;
+        strcpy(processTable[nextPid].state, "Ready");
+        enqueue(readyQueue, &rqRear, nextPid);     
+        int index=findVariable(processTable[pid].memStart,processTable[pid].memEnd,"State");
+        setMemory(index,"State","Ready");
+        //displayMemory();
+        processList();
+    } else {
+        mutexes[m].locked = false;
+        mutexes[m].ownerPid = -1;
+    }
+    displayMutex();
+    //QueueSection();*/
+        int m = getMutexIndex(resource);
+        if (m < 0 || mutexes[m].ownerPid != pid) return;
+    
+        int nextPid = dequeue(mutexes[m].queue, &mutexes[m].front, &mutexes[m].rear);
+        if (nextPid >= 0) {
+            mutexes[m].ownerPid = nextPid;
+            strcpy(processTable[nextPid].state, "Ready");
+            int idx = findVariable(processTable[nextPid].memStart, processTable[nextPid].memEnd, "State");
+            setMemory(idx, "State", "Ready");
+    
+            // Remove from global blocked queue
+            for (int i = bqFront; i < bqRear; i++) {
+                int idx = i % MAX_QUEUE;
+                if (blockedQueue[idx] == nextPid) {
+                    for (int j = i; j < bqRear - 1; j++)
+                        blockedQueue[j % MAX_QUEUE] = blockedQueue[(j + 1) % MAX_QUEUE];
+                    bqRear--;
+                    break;
+                }
+            }
+    
+            // Requeue based on level
+            switch (processTable[nextPid].latestLevel) {
+                case 0: enqueue(readyQueue, &rqRear, nextPid); break;
+                case 1: enqueue(readyQueue2, &rqRear2, nextPid); break;
+                case 2: enqueue(readyQueue3, &rqRear3, nextPid); break;
+                case 3: enqueue(readyQueue4, &rqRear4, nextPid); break;
+                default: enqueue(readyQueue, &rqRear, nextPid);
+            }
+        } else {
+            mutexes[m].locked = false;
+            mutexes[m].ownerPid=-1;
+        }
+    }
+
+//====gets the pid of the 1rst element in the queue====
+int getPID(int* queue, int* front, int* rear) {
+    if (*front == *rear) return -1;
+    int pid = queue[*front % MAX_QUEUE];
+    //printf("%d",pid);
+    return pid;
+}
+
+
+// ======= Memory Management =======
+int allocateMemory(int size) {
+    int count = 0, start = -1;
+    for (int i = 0; i < MEMORY_SIZE; i++) {
+        if (strlen(memory[i].variableName) == 0) {
+            if (start < 0) start = i;
+            if (++count == size) return start;
+        } else {
+            count = 0;
+            start = -1;
+        }
+    }
+    return -1;
+}
+void wait_seconds(int seconds) {
+    clock_t start_time = clock();
+    clock_t wait_time = seconds * CLOCKS_PER_SEC;
+
+    while ((clock() - start_time) < wait_time) {
+        // Busy-wait loop
+    }
+}
+
+
+// ======= Instruction Execution =======
+void executeInstruction(int pid){//int quantum) {
+    PCB* p = &processTable[pid];
+    int instrStart = p->memStart + VARS_PER_PROC + PCB_SIZE;
+    if (instrStart + p->pc > p->memEnd) return;
+
+    char* instr = memory[instrStart + p->pc].variableValue;
+    char cmd[200], arg1[200], arg2[200],arg3[200];
+    sscanf(instr, "%s %s %s %s", cmd, arg1, arg2, arg3);
+    printf("\nCycle %d: P%d should be executing %s\n", current_clock_cycles, pid+1,cmd);
+    current_clock_cycles++;
+    printf("---------------\n");
+   /// current_clock_cycles++;
+    if (strcmp(cmd, "print") == 0) {
+        int idx = findVariable(p->memStart, p->memEnd, arg1);
+        if (idx >= 0)
+            printf("[P%d] %s\n", pid+1, memory[idx].variableValue);
+        else
+            printf("[P%d] %s\n", pid+1, arg1);
+
+    } else if (strcmp(cmd, "assign") == 0) {
+        if (strcmp(arg2, "input") == 0) {
+            char input[50];
+            printf("[P%d] Please enter a value for %s: ", pid+1, arg1);
+            scanf("%s", input);
+            int idx = findVariable(p->memStart, p->memEnd, arg1);
+            if (idx < 0) {
+                for (int i = p->memStart; i < p->memStart + VARS_PER_PROC; i++) {
+                    if (strcmp(memory[i].variableName, "var") == 0) {
+                        strcpy(memory[i].variableName, arg1);
+                        strcpy(memory[i].variableValue, input);
+                        //displayMemory();
+                        break;
+                    }
+                }
+            } else {
+                strcpy(memory[idx].variableValue, input);
+                //displayMemory();
+            }
+        }
+        else if(strcmp(arg2, "readFile") == 0){
+            FILE* f = fopen(arg3, "r");
+            if (f) {
+                char line[100];
+                while (fgets(line, sizeof(line), f)) {
+                }
+                int idx = findVariable(p->memStart, p->memEnd, arg1);
+            if (idx < 0) {
+                for (int i = p->memStart; i < p->memStart + VARS_PER_PROC; i++) {
+                    if (strcmp(memory[i].variableName, "var") == 0) {
+                        strcpy(memory[i].variableName, arg1);
+                        strcpy(memory[i].variableValue, line);
+                        //displayMemory();
+                        break;
+                    }
+                }
+            } else {
+                strcpy(memory[idx].variableValue, line);
+                //displayMemory();
+            }
+                fclose(f);
+            }
+        }
+         else {
+            int idx = findVariable(p->memStart, p->memEnd, arg1);
+            if (idx < 0) {
+                for (int i = p->memStart; i < p->memStart + VARS_PER_PROC; i++) {
+                    if (strcmp(memory[i].variableName, "var") == 0) {
+                        strcpy(memory[i].variableName, arg1);
+                        strcpy(memory[i].variableValue, arg2);
+                        //displayMemory();
+                        break;
+                    }
+                }
+            } else {
+                strcpy(memory[idx].variableValue, arg2);
+                //displayMemory();
+            }
+        }
+
+    } else if (strcmp(cmd, "writeFile") == 0) {
+        FILE* f = fopen(arg1, "w"); 
+        fprintf(f, "%s\n", arg2); 
+        fclose(f);
+        printf("[P%d] Wrote to file %s\n", pid+1, arg1);
+
+    } else if (strcmp(cmd, "readFile") == 0) {
+        FILE* f = fopen(arg1, "r");
+        if (f) {
+            char line[100];
+            while (fgets(line, sizeof(line), f)) printf("[P%d] %s", pid+1, line);
+            fclose(f);
+        }
+
+    } else if (strcmp(cmd, "printFromTo") == 0) {
+        int i1 = findVariable(p->memStart, p->memEnd, arg1);
+        int i2 = findVariable(p->memStart, p->memEnd, arg2);
+        int from = i1 >= 0 ? atoi(memory[i1].variableValue) : atoi(arg1);
+        int to   = i2 >= 0 ? atoi(memory[i2].variableValue) : atoi(arg2);
+        for (int x = from; x <= to; x++) 
+           printf("[P%d] %d\n", pid+1, x);
+
+    } else if (strcmp(cmd, "semWait") == 0) {
+        semWait(pid, arg1);
+    } else if (strcmp(cmd, "semSignal") == 0) {
+        semSignal(pid, arg1);
+    }
+
+    p->pc++;
+}
+/*void deAllocateMemory(PCB *p){
+    while( p->memStart< p->memEnd){
+        memory[p->memStart].variableName="";
+        memory[p->memStart].variableValue="";
+    }
+
+}*/
+// ======= Program Loader =======
+void loadProgram(const char* filename, int arrivalTime) {
+    FILE* file = fopen(filename, "r");
+    if (!file) { 
+        printf("Error loading %s\n", filename); return; 
+    }
+    char* lines[MAX_INSTR_PER_PROC]; 
+    char buf[100]; 
+    int count = 0;
+    while (fgets(buf, sizeof(buf), file)) 
+    lines[count++] = strdup(buf);
+    fclose(file);
+
+    int size = VARS_PER_PROC + PCB_SIZE + count;
+    int start = allocateMemory(size);
+    if (start < 0) { printf("Not enough memory for %s\n", filename); return; }
+
+    int i = start;
+    for (int v=0; v<VARS_PER_PROC; v++) 
+        setMemory(i++, "var", "");
+    char tmp[50];
+    sprintf(tmp, "%d", processCount); 
+    setMemory(i++, "PID", tmp);
+    setMemory(i++, "State", "Ready");
+    setMemory(i++, "Priority", "1");
+    setMemory(i++, "PC", "0");
+    sprintf(tmp, "%d-%d", start, start+size-1); 
+    setMemory(i++, "Bounds", tmp);
+    for (int l=0; l<count; l++) 
+      setMemory(i++, "instr", lines[l]);
+
+    PCB* p = &processTable[processCount++];
+    p->pid = processCount; 
+    strcpy(p->state, "Ready"); 
+    p->priority=1;
+    p->pc=0; 
+    p->memStart=start; 
+    p->memEnd=start+size-1;
+    p->arrivalTime=arrivalTime; 
+    p->created=true;
+    p->hasArrived=0;
+    //overviewSection();
+    //processList();
+    //displayMemory();
+    //arrivaltimePro(processCount,arrivalTime)
+
+    //enqueue(readyQueue, &rqRear, p->pid);
+}
+
+// ======= Schedulers =======
+void firstComeFirstServe() {
+    if(stop==false){
+    int tmp = processCount;
+
+    while (rqFront < rqRear || tmp > 0) {
+        // Load new processes arriving at this clock cycle
+        for (int i = 0; i < processCount; i++) {
+            if (processTable[i].arrivalTime == current_clock_cycles) {
+                enqueue(readyQueue, &rqRear, i);
+                strcpy(processTable[i].state, "Ready");
+                int index = findVariable(processTable[i].memStart, processTable[i].memEnd, "State");
+                setMemory(index, "State", "Ready");
+                processList();
+            }
+        }
+
+        // If there's a process to run
+        if (rqFront < rqRear) {
+            int pid = dequeue(readyQueue, &rqFront, &rqRear);
+            PCB* p = &processTable[pid];
+
+            strcpy(p->state, "Running");
+            int index = findVariable(p->memStart, p->memEnd, "State");
+            setMemory(index, "State", "Running");
+            processList();
+            // Execute all instructions for this process
+            while (p->pc + p->memStart + PCB_SIZE + VARS_PER_PROC <= p->memEnd) {
+                // Execute one instruction
+                //QueueSection();
+                executeInstruction(pid);
+                //current_clock_cycles++;  // Advance time
+                overviewSection();
+                // Check if any new process arrives at this new clock cycle
+                for (int i = 0; i < processCount; i++) {
+                    if (processTable[i].arrivalTime == current_clock_cycles) {
+                        enqueue(readyQueue, &rqRear, i);
+                        strcpy(processTable[i].state, "Ready");
+                        int idx = findVariable(processTable[i].memStart, processTable[i].memEnd, "State");
+                        setMemory(idx, "State", "Ready");
+                        processList();
+                        //QueueSection();
+                    }
+                }
+            }
+
+            // Mark process as terminated
+            strcpy(p->state, "Terminated");
+            index = findVariable(p->memStart, p->memEnd, "State");
+            setMemory(index, "State", "Terminated");
+            tmp--;
+            processList();
+            overviewSection();
+        } else {
+            // If no process is ready, advance time
+            current_clock_cycles++;
+            overviewSection();
+        }
+    }
+}}
+
+
+void roundRobin(int quantum) {
+    if(stop==false){
+    int tmp = processCount;
+
+    while (rqFront < rqRear || tmp > 0) {
+        // Load processes arriving at the current clock cycle
+        for (int i = 0; i < processCount; i++) {
+            if (processTable[i].arrivalTime == current_clock_cycles) {
+                enqueue(readyQueue, &rqRear, i);
+                strcpy(processTable[i].state, "Ready");
+                int index = findVariable(processTable[i].memStart, processTable[i].memEnd, "State");
+                setMemory(index, "State", "Ready");
+                processList();
+            }
+        }
+
+        if (rqFront < rqRear) {
+            int pid = dequeue(readyQueue, &rqFront, &rqRear);
+            PCB* p = &processTable[pid];
+
+            if (strcmp(p->state, "Terminated") == 0){
+                processList();
+                overviewSection();
+                continue;}
+
+            strcpy(p->state, "Running");
+            int index = findVariable(p->memStart, p->memEnd, "State");
+            setMemory(index, "State", "Running");
+            processList();
+            int tq = quantum;
+
+            // Execute for up to 'quantum' time slices or until process ends
+            while (tq > 0 && p->pc + p->memStart + PCB_SIZE + VARS_PER_PROC <= p->memEnd) {
+                executeInstruction(pid);
+                //current_clock_cycles++;  // Advance time per instruction
+
+                // Check for newly arriving processes
+                for (int i = 0; i < processCount; i++) {
+                    if (processTable[i].arrivalTime == current_clock_cycles) {
+                        enqueue(readyQueue, &rqRear, i);
+                        strcpy(processTable[i].state, "Ready");
+                        int idx = findVariable(processTable[i].memStart, processTable[i].memEnd, "State");
+                        setMemory(idx, "State", "Ready");
+                        processList();
+                    }
+                }
+
+                if (strcmp(p->state, "Blocked") == 0) {
+                    break;
+                }
+
+                tq--;
+            }
+
+            if (strcmp(p->state, "Blocked") == 0) {
+                // Do nothing; blocked process will rejoin later
+            } else if (p->pc + p->memStart + PCB_SIZE + VARS_PER_PROC <= p->memEnd) {
+                strcpy(p->state, "Ready");
+                index = findVariable(p->memStart, p->memEnd, "State");
+                setMemory(index, "State", "Ready");
+                enqueue(readyQueue, &rqRear, pid);
+                processList();
+            } else {
+                strcpy(p->state, "Terminated");
+                index = findVariable(p->memStart, p->memEnd, "State");
+                setMemory(index, "State", "Terminated");
+                tmp--;
+                //overviewSection();
+                processList();
+            }
+             overviewSection();
+        } else {
+            // If no process is ready, just increment clock
+            current_clock_cycles++;
+
+            // Still need to check for new arrivals on idle clock
+            for (int i = 0; i < processCount; i++) {
+                if (processTable[i].arrivalTime == current_clock_cycles) {
+                    enqueue(readyQueue, &rqRear, i);
+                    strcpy(processTable[i].state, "Ready");
+                    int idx = findVariable(processTable[i].memStart, processTable[i].memEnd, "State");
+                    setMemory(idx, "State", "Ready");
+                }
+            }
+            processList();
+            overviewSection();
+        }
+    }
+}}
+
+
+
+
+
+void printMLFQState() {
+    printf("\n=== MLFQ Queues at Time %d ===\n", current_clock_cycles);
+
+    printf("Level 0 (Q0, Quantum 1): ");
+    for (int i = rqFront; i < rqRear; i++)
+        printf("P%d ", readyQueue[i]);
+    printf("\n");
+
+    printf("Level 1 (Q1, Quantum 2): ");
+    for (int i = rqFront2; i < rqRear2; i++)
+        printf("P%d ", readyQueue2[i]);
+    printf("\n");
+
+    printf("Level 2 (Q2, Quantum 4): ");
+    for (int i = rqFront3; i < rqRear3; i++)
+        printf("P%d ", readyQueue3[i]);
+    printf("\n");
+
+    printf("Level 3 (Q3, Quantum 8): ");
+    for (int i = rqFront4; i < rqRear4; i++)
+        printf("P%d ", readyQueue4[i]);
+    printf("\n");
+}
+
+
+
+
+
+// Updated: runProcessFromQueue with tmp decrement on termination
+void runProcessFromQueue(int* queue, int* front, int* rear, int level, int quantum, int* tmp) {
+    int pid = dequeue(queue, front, rear);
+    if (pid < 0) return;
+
+    PCB* proc = &processTable[pid];
+    strcpy(proc->state, "Running");
+    int idx = findVariable(proc->memStart, proc->memEnd, "State");
+    setMemory(idx, "State", "Running");
+
+    for (int t = 0; t < quantum && strcmp(proc->state, "Blocked") != 0; t++) {
+
+
+        if (totalExecutedCycles >= 40) {
+            // Stop executing further cycles
+            // printf("Maximum total cycle limit (24) reached.\n");
+            return;
+        }
+
+
+        //  printf("t%d\n", t);
+
+
+
+
+
+      
+        executeInstruction(pid);
+
+
+      
+
+        
+        totalExecutedCycles++;  
+       
+      
+
+
+
+
+        // ✅ Check for new arrivals during quantum
+        // for (int i = 0; i < processCount; i++) {
+        //     if (processTable[i].arrivalTime == current_clock_cycles) {
+        //         printf("Process %d arrived at time %d\n", i, current_clock_cycles);
+        //         enqueue(readyQueue, &rqRear, i);
+        //         strcpy(processTable[i].state, "Ready");
+        //         int index = findVariable(processTable[i].memStart, processTable[i].memEnd, "State");
+        //         setMemory(index, "State", "Ready");
+        //     }
+        // }
+
+
+
+        for (int i = 0; i < processCount; i++) {
+            if (processTable[i].arrivalTime == current_clock_cycles && !processTable[i].hasArrived) {
+                printf("Process %d arrived at time %d\n", i, current_clock_cycles);
+                enqueue(readyQueue, &rqRear, i);
+                strcpy(processTable[i].state, "Ready");
+                processTable[i].hasArrived = 1; // ✅ Prevent re-insertion
+                int index = findVariable(processTable[i].memStart, processTable[i].memEnd, "State");
+                setMemory(index, "State", "Ready");
+            }
+        }
+        
+
+    }
+
+    if (strcmp(proc->state, "Terminated") == 0) {
+        (*tmp)--;
+        return;
+    }
+
+     // Demote if not lowest
+     if (proc->latestLevel < 3)
+     proc->latestLevel++;
+
+
+    if (strcmp(proc->state, "Blocked") == 0) return;
+
+   
+
+    strcpy(proc->state, "Ready");
+    idx = findVariable(proc->memStart, proc->memEnd, "State");
+    setMemory(idx, "State", "Ready");
+
+    switch (proc->latestLevel) {
+        case 1: enqueue(readyQueue2, &rqRear2, pid); break;
+        case 2: enqueue(readyQueue3, &rqRear3, pid); break;
+        case 3: enqueue(readyQueue4, &rqRear4, pid); break;
+        default: enqueue(readyQueue, &rqRear, pid);
+    }
+}
+
+
+
+
+
+// Updated multilevelFeedback loop
+void multilevelFeedback() {
+    int tmp = processCount;
+    
+    while (rqFront < rqRear || rqFront2 < rqRear2 || rqFront3 < rqRear3 || rqFront4 < rqRear4 || tmp > 0  && totalExecutedCycles < 40) {
+
+      
+        for (int i = 0; i < processCount; i++) {
+            if (processTable[i].arrivalTime == current_clock_cycles && !processTable[i].hasArrived) {
+                printf("Process %d arrived at time %d\n", i, current_clock_cycles);
+                enqueue(readyQueue, &rqRear, i);
+                strcpy(processTable[i].state, "Ready");
+                processTable[i].hasArrived = 1; // ✅ Prevent re-insertion
+                int index = findVariable(processTable[i].memStart, processTable[i].memEnd, "State");
+                setMemory(index, "State", "Ready");
+            }
+        }
+        
+
+            printMLFQState();
+
+        // ✅ If anything arrived, give them a chance immediately
+        if (rqFront < rqRear) {
+            runProcessFromQueue(readyQueue, &rqFront, &rqRear, 0, 1, &tmp);
+        } else if (rqFront2 < rqRear2) {
+            runProcessFromQueue(readyQueue2, &rqFront2, &rqRear2, 1, 2, &tmp);
+        } else if (rqFront3 < rqRear3) {
+            runProcessFromQueue(readyQueue3, &rqFront3, &rqRear3, 2, 4, &tmp);
+        } else if (rqFront4 < rqRear4) {
+            runProcessFromQueue(readyQueue4, &rqFront4, &rqRear4, 3, 8, &tmp);
+        } else {
+            // Nothing ready; advance clock
+            current_clock_cycles++;
+     }
+   }
+}
+
+
+
+
+
+
+
+/*void multilevelFeedback() {
+    if(stop==false){
+    int tmp = processCount;
+    while (rqFront < rqRear || rqFront1 < rqRear1|| rqFront2 < rqRear2 || rqFront3 < rqRear3 ||tmp > 0) {
+        // Check for new arrivals
+        for (int i = 0; i < processCount; i++) {
+            if (processTable[i].arrivalTime == current_clock_cycles) {
+                enqueue(readyQueue, &rqRear, i);
+                strcpy(processTable[i].state, "Ready");
+                int index = findVariable(processTable[i].memStart, processTable[i].memEnd, "State");
+                setMemory(index, "State", "Ready");
+            }
+        }
+
+        int pid = -1; 
+        int quantum = 0;
+        if (rqFront < rqRear) {
+            pid = getPID(readyQueue, &rqFront, &rqRear);
+            quantum = 1;
+        } else if (rqFront1 < rqRear1) {
+            pid = getPID(readyQueue1, &rqFront1, &rqRear1);
+            quantum = 2;
+        } else if (rqFront2 < rqRear2){
+            pid = getPID(readyQueue2, &rqFront2, &rqRear2);
+            quantum = 4;
+        }
+        else if (rqFront3<rqRear3){
+                pid = getPID(readyQueue3, &rqFront3, &rqRear3);
+                quantum = 8;
+        }
+        else{
+
+        }
+        
+
+        if (pid != -1) {
+            PCB* p = &processTable[pid];
+            if (strcmp(p->state, "Terminated") == 0)
+                 continue;
+
+            strcpy(p->state, "Running");
+            int idx = findVariable(p->memStart, p->memEnd, "State");
+            setMemory(idx, "State", "Running");
+
+            int executed = 0;
+            while (executed < quantum && p->pc + p->memStart + PCB_SIZE + VARS_PER_PROC <= p->memEnd) {
+                executeInstruction(pid,quantum);
+                executed++;
+                current_clock_cycles++;
+                for (int i = 0; i < processCount; i++) {
+                    if (processTable[i].arrivalTime == current_clock_cycles) {
+                        enqueue(readyQueue, &rqRear, i);
+                        strcpy(processTable[i].state, "Ready");
+                        int idx2 = findVariable(processTable[i].memStart, processTable[i].memEnd, "State");
+                        setMemory(idx2, "State", "Ready");
+                    }
+                }
+        
+                
+
+                // if(p->state=="Blocked"){
+                //     enqueue(blockedQueue,bqRear,pid);
+                //     dequeue()
+
+
+                // }
+                if(strcmp(p->state, "Blocked")==1){
+                if (executed==quantum )
+                {
+                    
+                    switch (executed)
+                    {
+                    case 1:   dequeue(readyQueue,&rqFront,&rqRear); enqueue(readyQueue1,&rqRear1,pid);break;
+                    case 2:    dequeue(readyQueue1,&rqFront1,&rqRear1); enqueue(readyQueue2,&rqRear2,pid);break;
+                    case 4:   dequeue(readyQueue2,&rqFront2,&rqRear2); enqueue(readyQueue3,&rqRear3,pid);break;
+                    
+                    default: break;
+                    }
+
+                }}
+                if (p->pc + p->memStart + PCB_SIZE + VARS_PER_PROC > p->memEnd){
+                    strcpy(p->state, "Terminated");
+                    tmp--;
+                }
+
+
+
+                // Handle arrivals during quantum
+                /*for (int i = 0; i < processCount; i++) {   //remember this
+                    if (processTable[i].arrivalTime == current_clock_cycles) {
+                        enqueue(readyQueue, &rqRear, i);
+                        strcpy(processTable[i].state, "Ready");
+                        int idx2 = findVariable(processTable[i].memStart, processTable[i].memEnd, "State");
+                        setMemory(idx2, "State", "Ready");
+                    }
+                }
+
+                //if (strcmp(p->state, "Blocked") == 0) break;
+            }
+
+
+            ///if (strcmp(p->state, "Blocked") == 0) {
+                // stay in blocked queue
+            ///} else if (p->pc + p->memStart + PCB_SIZE + VARS_PER_PROC <= p->memEnd) {
+               /// strcpy(p->state, "Ready");
+               /// setMemory(idx, "State", "Ready");
+
+                // if (quantum == 1)
+                //     enqueue(readyQueue1, &rqRear1, pid);
+                // else if (quantum == 2)
+                //     enqueue(readyQueue2, &rqRear2, pid);
+                // else
+                //     enqueue(readyQueue3, &rqRear3, pid); // stays in lowest queue
+            ///} else {
+               /// strcpy(p->state, "Terminated");
+               /// setMemory(idx, "State", "Terminated");
+               /// tmp--;
+           /// }
+        }/// else {
+         ///   current_clock_cycles++;
+         ///   for (int i = 0; i < processCount; i++) {
+         ///       if (processTable[i].arrivalTime == current_clock_cycles) {
+         ///           enqueue(readyQueue, &rqRear, i);
+         ///           strcpy(processTable[i].state, "Ready");
+         ///          int index = findVariable(processTable[i].memStart, processTable[i].memEnd, "State");
+         ///           setMemory(index, "State", "Ready");
+         ///       }
+        ///    }
+      ///  }
+    }
+}}}*/
+void startSimulation(){
+    stop=false;
+    // initializeMemory();
+    // initializeMutexes();
+    // loadProgram("Program_1.txt",1);
+    // loadProgram("Program_2.txt",3);
+    // loadProgram("Program_3.txt",0);
+    // processList();
+    // resetSimulation();
+    //inc();
+    printf("Choose scheduler:\n1. FCFS\n2. Round Robin\n3. Multilevel Feedback Queue\nEnter choice: "); 
+    scanf("%d", &choice);
+    switch(choice) {
+        case 1: firstComeFirstServe(); break;
+        case 2: {
+            int q; printf("Enter quantum: "); scanf("%d", &q);
+            roundRobin(q); break;
+        }
+        case 3: multilevelFeedback(); break;
+        default: printf("Invalid choice\n");
+    }
+}
+//stop simulation
+void stopSimulation(){
+   stop=true;
+}
+
+//converts a wsl file path to windows file path
+void normalizePath(char *p) {
+    if (isalpha(p[0]) && p[1] == ':' && (p[2] == '\\' || p[2] == '/')) {
+        char drive = tolower(p[0]);
+        memmove(p + 6, p + 2, strlen(p + 2) + 1);
+        memcpy(p, "/mnt/", 5);
+        p[5] = drive;
+    }
+    for (int i = 0; p[i]; i++) {
+        if (p[i] == '\\') p[i] = '/';
+    }
+}
+//adds the program files to directory
+void addFileToProjectDirectory(const char *sourcePath, const char *destinationName) {
+    char cwd[PATH_MAX];
+    if (getcwd(cwd, sizeof(cwd))) {
+        printf("➡  Working directory: %s\n", cwd);
+    }
+
+    char command[512];
+    snprintf(command, sizeof(command), "cp \"%s\" \"%s\"", sourcePath, destinationName);
+    printf("➡  Running: %s\n", command);
+
+    int result = system(command);
+    if (result == -1) {
+        perror("❌  system() call failed");
+    } else if (WEXITSTATUS(result) != 0) {
+        printf("❌  cp exited with status %d\n", WEXITSTATUS(result));
+    } else {
+        printf("✅  File copied successfully as %s\n", destinationName);
+    }
+}
+
+void AddProcess(){
+    char sourcePath[256];
+    char destinationName[256];
+    int arrivalTime;
+
+    printf("Enter the full Windows path to the program file: ");
+    scanf(" %[^\n]", sourcePath);
+    //stripQuotes(sourcePath);
+
+    printf("Enter the new name for the file in the project directory: ");
+    scanf(" %[^\n]", destinationName);
+    //stripQuotes(destinationName);
+
+    printf("Enter the arrival time for the process: ");
+    scanf("%d", &arrivalTime);
+
+    normalizePath(sourcePath);
+    addFileToProjectDirectory(sourcePath, destinationName);
+    loadProgram(destinationName,arrivalTime);
+    //processList();
+    //overviewSection();
+    //loadProgram(destinationName,arrivalTime);
+    //if(totalNo_of_processes<MAX_PROCESSES)
+      //processes[totalNo_of_processes]=
+    //totalNo_of_processes++;
+}
+/*void arrivalTimePro(int pid,int arriveTime){
+  PCB* p=processTable[pid];
+  if(current_clock_cycles==arriveTime){
+        //loadProgram(destinationName,arrivalTime);
+        enqueue(readyQueue,rqRear,pid);
+    }
+    else if(clk_cycle_number>arriveTime){
+        enqueue(readyQueue,rqRear,pid);
+    }
+}*/
+//removes quotes from a string
+
+
+//reset simulation
+void resetSimulation(){
+    processCount=0;
+    current_clock_cycles=0;
+    rqFront = 0, rqRear = 0,bqFront = 0, bqRear = 0,rqFront2 = 0, rqRear2 = 0,rqFront3 = 0, rqRear3 = 0,rqFront4 = 0, rqRear4 = 0;
+    initializeMemory();
+    initializeMutexes();
+    processList();
+    overviewSection();
+    QueueSection();
+    //printf("\n no procesess");
+}
+
+// ======= Main =======
+int main() {
+    initializeMemory();
+    initializeMutexes();
+    AddProcess();
+    AddProcess();
+    AddProcess();
+    startSimulation();
+    //QueueSection();
+    
+    return 0;
+}
+
+
+
+
+
+
+
+
+
+// #include <stdio.h>
+// #include <stdlib.h>
+// #include <string.h>
+
+// #define MAX_PROCESSES 10
+// #define MAX_QUEUE_SIZE 10
+// #define MAX_MEMORY_WORDS 60
+// #define MAX_RESOURCES 3
+// #define NUM_PRIORITY_LEVELS 4
+// #define MAX_INSTRUCTION_LENGTH 100
+// #define MAX_VAR_LENGTH 20
+
+// // Process states
+// typedef enum {
+//     NEW,
+//     READY,
+//     RUNNING,
+//     BLOCKED,
+//     TERMINATED
+// } ProcessState;
+
+// // Forward declaration
+// typedef struct PCB PCB;
+
+// // Resource structure
+// typedef struct {
+//     char name[20];
+//     int available;    // 1 if available, 0 if not
+//     PCB* owner;       // Process that currently owns the resource
+//     PCB* blockedQueue[MAX_QUEUE_SIZE];
+//     int blockedQueueSize;
+// } Resource;
+
+// // Variable structure
+// typedef struct {
+//     char name[MAX_VAR_LENGTH];
+//     char value[MAX_VAR_LENGTH];
+//     int isAssigned;
+// } Variable;
+
+// // PCB structure
+// struct PCB {
+//     int pid;
+//     ProcessState state;
+//     int priority;     // 1 (highest) to 4 (lowest)
+//     int pc;           // Program counter
+//     int memLowerBound;
+//     int memUpperBound;
+//     char** instructions;
+//     int instructionCount;
+//     int arrivalTime;
+//     int quantum;      // Quantum for this process based on its priority level
+//     int executionTime; // Time spent executing in current level
+//     Variable variables[10]; // Array to store process variables
+//     int varCount;     // Number of variables
+// };
+
+// // Ready queues (one for each priority level)
+// PCB* readyQueues[NUM_PRIORITY_LEVELS][MAX_QUEUE_SIZE];
+// int readyQueueSizes[NUM_PRIORITY_LEVELS] = {0};
+
+// // Blocked queue
+// PCB* blockedQueue[MAX_QUEUE_SIZE];
+// int blockedQueueSize = 0;
+
+// // Resources
+// Resource resources[MAX_RESOURCES];
+
+// // Running process
+// PCB* runningProcess = NULL;
+
+// // All processes
+// PCB* processes[MAX_PROCESSES];
+// int processCount = 0;
+
+// // Current clock cycle
+// int currentCycle = 0;
+
+// // Memory representation
+// char memory[MAX_MEMORY_WORDS][2][MAX_VAR_LENGTH];
+
+// // Initialize resources
+// void initializeResources() {
+//     // Initialize userInput resource
+//     strcpy(resources[0].name, "userInput");
+//     resources[0].available = 1;
+//     resources[0].owner = NULL;
+//     resources[0].blockedQueueSize = 0;
+    
+//     // Initialize file resource
+//     strcpy(resources[1].name, "file");
+//     resources[1].available = 1;
+//     resources[1].owner = NULL;
+//     resources[1].blockedQueueSize = 0;
+    
+//     // Initialize userOutput resource
+//     strcpy(resources[2].name, "userOutput");
+//     resources[2].available = 1;
+//     resources[2].owner = NULL;
+//     resources[2].blockedQueueSize = 0;
+// }
+
+// // Get resource index by name
+// int getResourceIndex(char* resourceName) {
+//     if (strcmp(resourceName, "userInput") == 0) return 0;
+//     if (strcmp(resourceName, "file") == 0) return 1;
+//     if (strcmp(resourceName, "userOutput") == 0) return 2;
+//     return -1;
+// }
+
+// // Add process to ready queue based on priority
+// void addToReadyQueue(PCB* process) {
+//     int priority = process->priority - 1; // Convert to 0-based index
+    
+//     if (readyQueueSizes[priority] < MAX_QUEUE_SIZE) {
+//         readyQueues[priority][readyQueueSizes[priority]] = process;
+//         readyQueueSizes[priority]++;
+//         process->state = READY;
+//     }
+// }
+
+// // Remove process from ready queue
+// PCB* removeFromReadyQueue(int priority) {
+//     if (readyQueueSizes[priority] <= 0) return NULL;
+    
+//     PCB* process = readyQueues[priority][0];
+    
+//     // Shift all processes in the queue
+//     for (int i = 0; i < readyQueueSizes[priority] - 1; i++) {
+//         readyQueues[priority][i] = readyQueues[priority][i + 1];
+//     }
+    
+//     readyQueueSizes[priority]--;
+//     return process;
+// }
+
+// // Add process to blocked queue
+// void addToBlockedQueue(PCB* process) {
+//     if (blockedQueueSize < MAX_QUEUE_SIZE) {
+//         blockedQueue[blockedQueueSize] = process;
+//         blockedQueueSize++;
+//         process->state = BLOCKED;
+//     }
+// }
+
+// // Remove specific process from blocked queue
+// void removeFromBlockedQueue(PCB* process) {
+//     int found = -1;
+    
+//     for (int i = 0; i < blockedQueueSize; i++) {
+//         if (blockedQueue[i] == process) {
+//             found = i;
+//             break;
+//         }
+//     }
+    
+//     if (found != -1) {
+//         // Shift all processes after the found one
+//         for (int i = found; i < blockedQueueSize - 1; i++) {
+//             blockedQueue[i] = blockedQueue[i + 1];
+//         }
+        
+//         blockedQueueSize--;
+//     }
+// }
+
+// // Add process to resource's blocked queue
+// void addToResourceBlockedQueue(int resourceIndex, PCB* process) {
+//     Resource* resource = &resources[resourceIndex];
+    
+//     if (resource->blockedQueueSize < MAX_QUEUE_SIZE) {
+//         resource->blockedQueue[resource->blockedQueueSize] = process;
+//         resource->blockedQueueSize++;
+//     }
+// }
+
+// // Get highest priority process from resource's blocked queue
+// PCB* getHighestPriorityBlockedProcess(int resourceIndex) {
+//     Resource* resource = &resources[resourceIndex];
+    
+//     if (resource->blockedQueueSize <= 0) return NULL;
+    
+//     // Find the process with highest priority (lowest priority number)
+//     int highestPriorityIndex = 0;
+//     for (int i = 1; i < resource->blockedQueueSize; i++) {
+//         if (resource->blockedQueue[i]->priority < resource->blockedQueue[highestPriorityIndex]->priority) {
+//             highestPriorityIndex = i;
+//         }
+//     }
+    
+//     PCB* process = resource->blockedQueue[highestPriorityIndex];
+    
+//     // Remove from resource's blocked queue
+//     for (int i = highestPriorityIndex; i < resource->blockedQueueSize - 1; i++) {
+//         resource->blockedQueue[i] = resource->blockedQueue[i + 1];
+//     }
+    
+//     resource->blockedQueueSize--;
+//     return process;
+// }
+
+// // Find variable in process
+// int findVariable(PCB* process, char* varName) {
+//     for (int i = 0; i < process->varCount; i++) {
+//         if (strcmp(process->variables[i].name, varName) == 0) {
+//             return i;
+//         }
+//     }
+//     return -1;
+// }
+
+// // Execute semWait instruction
+// void executeSemWait(char* resourceName) {
+//     int resourceIndex = getResourceIndex(resourceName);
+    
+//     if (resourceIndex == -1) {
+//         printf("Error: Unknown resource: %s\n", resourceName);
+//         return;
+//     }
+    
+//     Resource* resource = &resources[resourceIndex];
+    
+//     if (resource->available) {
+//         // Resource is available, acquire it
+//         resource->available = 0;
+//         resource->owner = runningProcess;
+//         runningProcess->pc++; // Increment PC since this instruction succeeded
+//     } else {
+//         // Resource is not available, block the process
+//         printf("--------------------→P%d is blocked\n", runningProcess->pid);
+        
+//         // Add to resource's blocked queue
+//         addToResourceBlockedQueue(resourceIndex, runningProcess);
+        
+//         // Add to general blocked queue
+//         addToBlockedQueue(runningProcess);
+        
+//         // We don't increment PC here because when the process is unblocked,
+//         // it should retry this semWait instruction
+        
+//         // Set running process to NULL to force the scheduler to pick the next process
+//         runningProcess = NULL;
+//     }
+// }
+
+// // Execute semSignal instruction
+// void executeSemSignal(char* resourceName) {
+//     int resourceIndex = getResourceIndex(resourceName);
+    
+//     if (resourceIndex == -1) {
+//         printf("Error: Unknown resource: %s\n", resourceName);
+//         return;
+//     }
+    
+//     Resource* resource = &resources[resourceIndex];
+    
+//     // Release the resource
+//     resource->available = 1;
+//     resource->owner = NULL;
+    
+//     // If there are processes waiting for this resource
+//     if (resource->blockedQueueSize > 0) {
+//         // Get highest priority process
+//         PCB* processToUnblock = getHighestPriorityBlockedProcess(resourceIndex);
+        
+//         // Remove from general blocked queue
+//         removeFromBlockedQueue(processToUnblock);
+        
+//         // Add to ready queue
+//         addToReadyQueue(processToUnblock);
+        
+//         printf("-------------------→P%d is unblocked\n", processToUnblock->pid);
+//     }
+    
+//     // Increment PC for current process
+//     runningProcess->pc++;
+// }
+
+// // Execute assign instruction
+// void executeAssign(char* varName, char* value) {
+//     int varIndex = findVariable(runningProcess, varName);
+    
+//     // If variable doesn't exist, create it
+//     if (varIndex == -1) {
+//         if (runningProcess->varCount < 10) {
+//             varIndex = runningProcess->varCount;
+//             strcpy(runningProcess->variables[varIndex].name, varName);
+//             runningProcess->varCount++;
+//         } else {
+//             printf("Error: Process P%d has no more variable slots\n", runningProcess->pid);
+//             return;
+//         }
+//     }
+    
+//     // Assign the value
+//     runningProcess->variables[varIndex].isAssigned = 1;
+    
+//     if (strcmp(value, "input") == 0) {
+//         printf("[P%d] Please enter a value for %s: ", runningProcess->pid, varName);
+//         scanf("%s", runningProcess->variables[varIndex].value);
+//     } else {
+//         strcpy(runningProcess->variables[varIndex].value, value);
+//     }
+    
+//     // Increment PC
+//     runningProcess->pc++;
+// }
+
+// // Execute print instruction
+// void executePrint(char* varName) {
+//     int varIndex = findVariable(runningProcess, varName);
+    
+//     if (varIndex == -1) {
+//         printf("[P%d] Error: Variable %s not found\n", runningProcess->pid, varName);
+//     } else {
+//         printf("[P%d] %s\n", runningProcess->pid, runningProcess->variables[varIndex].value);
+//     }
+    
+//     // Increment PC
+//     runningProcess->pc++;
+// }
+
+// // Execute printFromTo instruction
+// void executePrintFromTo(char* startVar, char* endVar) {
+//     int startIndex = findVariable(runningProcess, startVar);
+//     int endIndex = findVariable(runningProcess, endVar);
+    
+//     if (startIndex == -1 || endIndex == -1) {
+//         printf("[P%d] Error: Variable not found\n", runningProcess->pid);
+//     } else {
+//         int start = atoi(runningProcess->variables[startIndex].value);
+//         int end = atoi(runningProcess->variables[endIndex].value);
+        
+//         printf("[P%d] Printing from %d to %d: ", runningProcess->pid, start, end);
+//         for (int i = start; i <= end; i++) {
+//             printf("%d ", i);
+//         }
+//         printf("\n");
+//     }
+    
+//     // Increment PC
+//     runningProcess->pc++;
+// }
+
+// // Execute writeFile instruction
+// void executeWriteFile(char* fileNameVar, char* dataVar) {
+//     int fileNameIndex = findVariable(runningProcess, fileNameVar);
+//     int dataIndex = findVariable(runningProcess, dataVar);
+    
+//     if (fileNameIndex == -1 || dataIndex == -1) {
+//         printf("[P%d] Error: Variable not found\n", runningProcess->pid);
+//     } else {
+//         char* fileName = runningProcess->variables[fileNameIndex].value;
+//         char* data = runningProcess->variables[dataIndex].value;
+        
+//         printf("[P%d] Writing '%s' to file '%s'\n", runningProcess->pid, data, fileName);
+        
+//         // In a real implementation, this would actually write to a file
+//         // FILE* file = fopen(fileName, "w");
+//         // fprintf(file, "%s", data);
+//         // fclose(file);
+//     }
+    
+//     // Increment PC
+//     runningProcess->pc++;
+// }
+
+// // Execute readFile instruction
+// void executeReadFile(char* varName, char* fileNameVar) {
+//     int varIndex = findVariable(runningProcess, varName);
+//     int fileNameIndex = findVariable(runningProcess, fileNameVar);
+    
+//     if (varIndex == -1 || fileNameIndex == -1) {
+//         printf("[P%d] Error: Variable not found\n", runningProcess->pid);
+//     } else {
+//         char* fileName = runningProcess->variables[fileNameIndex].value;
+        
+//         // In a real implementation, this would actually read from a file
+//         // Here we just simulate it by putting some content in the variable
+//         sprintf(runningProcess->variables[varIndex].value, "Content of file %s", fileName);
+//         runningProcess->variables[varIndex].isAssigned = 1;
+        
+//         printf("[P%d] Read content from file '%s'\n", runningProcess->pid, fileName);
+//     }
+    
+//     // Increment PC
+//     runningProcess->pc++;
+// }
+
+// // Parse and execute the current instruction
+// void executeCurrentInstruction() {
+//     if (runningProcess == NULL) {
+//         return;
+//     }
+    
+//     if (runningProcess->pc >= runningProcess->instructionCount) {
+//         runningProcess->state = TERMINATED;
+//         printf("Process P%d has terminated\n", runningProcess->pid);
+//         runningProcess = NULL;
+//         return;
+//     }
+    
+//     char instruction[MAX_INSTRUCTION_LENGTH];
+//     strcpy(instruction, runningProcess->instructions[runningProcess->pc]);
+    
+//     printf("Cycle %d: P%d should be executing %s\n", currentCycle, runningProcess->pid, instruction);
+    
+//     // Parse the instruction
+//     char cmd[20], arg1[20], arg2[20], arg3[20];
+    
+//     // Initialize to empty strings
+//     cmd[0] = arg1[0] = arg2[0] = arg3[0] = '\0';
+    
+//     // Parse based on instruction format
+//     if (strncmp(instruction, "semWait", 7) == 0) {
+//         sscanf(instruction, "%s %s", cmd, arg1);
+//         executeSemWait(arg1);
+//     } else if (strncmp(instruction, "semSignal", 9) == 0) {
+//         sscanf(instruction, "%s %s", cmd, arg1);
+//         executeSemSignal(arg1);
+//     } else if (strncmp(instruction, "assign", 6) == 0) {
+//         if (strstr(instruction, "readFile")) {
+//             sscanf(instruction, "%s %s %s %s", cmd, arg1, arg2, arg3); // assign b readFile a
+//             executeReadFile(arg1, arg3);
+//         } else {
+//             sscanf(instruction, "%s %s %s", cmd, arg1, arg2);
+//             executeAssign(arg1, arg2);
+//         }
+//     } else if (strncmp(instruction, "print", 5) == 0 && strncmp(instruction, "printFromTo", 11) != 0) {
+//         sscanf(instruction, "%s %s", cmd, arg1);
+//         executePrint(arg1);
+//     } else if (strncmp(instruction, "printFromTo", 11) == 0) {
+//         sscanf(instruction, "%s %s %s", cmd, arg1, arg2);
+//         executePrintFromTo(arg1, arg2);
+//     } else if (strncmp(instruction, "writeFile", 9) == 0) {
+//         sscanf(instruction, "%s %s %s", cmd, arg1, arg2);
+//         executeWriteFile(arg1, arg2);
+//     } else {
+//         printf("Unknown instruction: %s\n", instruction);
+//         runningProcess->pc++;
+//     }
+// }
+
+// // MLFQ scheduler
+// void mlfqScheduler() {
+//     // Check if the current running process has completed its quantum
+//     if (runningProcess != NULL) {
+//         runningProcess->executionTime++;
+        
+//         // Check if quantum expired or process is done
+//         if (runningProcess->executionTime >= runningProcess->quantum || 
+//             runningProcess->pc >= runningProcess->instructionCount ||
+//             runningProcess->state == BLOCKED) {
+            
+//             // If process is still running and not blocked
+//             if (runningProcess->pc < runningProcess->instructionCount && 
+//                 runningProcess->state != BLOCKED && 
+//                 runningProcess->state != TERMINATED) {
+                
+//                 // Demote the process if not at lowest priority
+//                 if (runningProcess->priority < NUM_PRIORITY_LEVELS) {
+//                     runningProcess->priority++;
+//                 }
+                
+//                 // Reset execution time
+//                 runningProcess->executionTime = 0;
+                
+//                 // Update quantum based on new priority level
+//                 runningProcess->quantum = 1 << (runningProcess->priority - 1);
+                
+//                 // Add back to ready queue
+//                 addToReadyQueue(runningProcess);
+//             } else if (runningProcess->pc >= runningProcess->instructionCount) {
+//                 // Process has completed
+//                 runningProcess->state = TERMINATED;
+//             }
+            
+//             // Clear running process if it's blocked or quantum expired
+//             if (runningProcess->state == BLOCKED || 
+//                 runningProcess->executionTime >= runningProcess->quantum ||
+//                 runningProcess->state == TERMINATED) {
+//                 runningProcess = NULL;
+//             }
+//         }
+//     }
+    
+//     // If no process is running, get the next process from the highest priority non-empty queue
+//     if (runningProcess == NULL) {
+//         for (int i = 0; i < NUM_PRIORITY_LEVELS; i++) {
+//             if (readyQueueSizes[i] > 0) {
+//                 runningProcess = removeFromReadyQueue(i);
+//                 runningProcess->state = RUNNING;
+//                 break;
+//             }
+//         }
+//     }
+// }
+
+// // Initialize MLFQ scheduler with 3 processes
+// void initializeMlfqWithThreeProcesses() {
+//     // Initialize resources
+//     initializeResources();
+    
+//     // Create Process 1 (Program_1.txt)
+//     PCB* p1 = (PCB*)malloc(sizeof(PCB));
+//     p1->pid = 1;
+//     p1->state = NEW;
+//     p1->priority = 1; // Highest priority
+//     p1->pc = 0;
+//     p1->memLowerBound = 0;
+//     p1->memUpperBound = 19;
+//     p1->arrivalTime = 0;
+//     p1->quantum = 1; // Quantum for highest priority
+//     p1->executionTime = 0;
+//     p1->varCount = 0;
+    
+//     // Set instructions for P1 (Program_1.txt)
+//     p1->instructionCount = 7;
+//     p1->instructions = (char*)malloc(p1->instructionCount * sizeof(char));
+//     p1->instructions[0] = strdup("semWait userInput");
+//     p1->instructions[1] = strdup("assign a input");
+//     p1->instructions[2] = strdup("assign b input");
+//     p1->instructions[3] = strdup("semSignal userInput");
+//     p1->instructions[4] = strdup("semWait userOutput");
+//     p1->instructions[5] = strdup("printFromTo a b");
+//     p1->instructions[6] = strdup("semSignal userOutput");
+    
+//     // Create Process 2 (Program_2.txt)
+//     PCB* p2 = (PCB*)malloc(sizeof(PCB));
+//     p2->pid = 2;
+//     p2->state = NEW;
+//     p2->priority = 1; // Highest priority
+//     p2->pc = 0;
+//     p2->memLowerBound = 20;
+//     p2->memUpperBound = 39;
+//     p2->arrivalTime = 0;
+//     p2->quantum = 1; // Quantum for highest priority
+//     p2->executionTime = 0;
+//     p2->varCount = 0;
+    
+//     // Set instructions for P2 (Program_2.txt)
+//     p2->instructionCount = 7;
+//     p2->instructions = (char*)malloc(p2->instructionCount * sizeof(char));
+//     p2->instructions[0] = strdup("semWait userInput");
+//     p2->instructions[1] = strdup("assign a input");
+//     p2->instructions[2] = strdup("assign b input");
+//     p2->instructions[3] = strdup("semSignal userInput");
+//     p2->instructions[4] = strdup("semWait file");
+//     p2->instructions[5] = strdup("writeFile a b");
+//     p2->instructions[6] = strdup("semSignal file");
+    
+//     // Create Process 3 (Program_3.txt)
+//     PCB* p3 = (PCB*)malloc(sizeof(PCB));
+//     p3->pid = 3;
+//     p3->state = NEW;
+//     p3->priority = 1; // Highest priority
+//     p3->pc = 0;
+//     p3->memLowerBound = 40;
+//     p3->memUpperBound = 59;
+//     p3->arrivalTime = 0;
+//     p3->quantum = 1; // Quantum for highest priority
+//     p3->executionTime = 0;
+//     p3->varCount = 0;
+    
+//     // Set instructions for P3 (Program_3.txt)
+//     p3->instructionCount = 9;
+//     p3->instructions = (char*)malloc(p3->instructionCount * sizeof(char));
+//     p3->instructions[0] = strdup("semWait userInput");
+//     p3->instructions[1] = strdup("assign a input");
+//     p3->instructions[2] = strdup("semSignal userInput");
+//     p3->instructions[3] = strdup("semWait file");
+//     p3->instructions[4] = strdup("assign b readFile a");
+//     p3->instructions[5] = strdup("semSignal file");
+//     p3->instructions[6] = strdup("semWait userOutput");
+//     p3->instructions[7] = strdup("print b");
+//     p3->instructions[8] = strdup("semSignal userOutput");
+    
+//     // Add processes to the list
+//     processes[0] = p3; // Process 3 starts first (based on expected output)
+//     processes[1] = p1; // Then Process 1
+//     processes[2] = p2; // Then Process 2
+//     processCount = 3;
+    
+//     // Add processes to ready queue in the right order
+//     addToReadyQueue(p3); // P3 starts first
+//     addToReadyQueue(p1); // P1 second
+//     addToReadyQueue(p2); // P2 third
+// }
+
+// // Run MLFQ simulation
+// void runMlfqSimulation() {
+//     initializeMlfqWithThreeProcesses();
+    
+//     // Maximum cycles to prevent infinite loops
+//     int maxCycles = 30;
+    
+//     // Run until all processes are terminated or max cycles reached
+//     while (currentCycle < maxCycles) {
+//         // Run the MLFQ scheduler to select next process
+//         mlfqScheduler();
+        
+//         // Execute current instruction
+//         executeCurrentInstruction();
+        
+//         // Check if all processes are terminated
+//         int allTerminated = 1;
+//         for (int i = 0; i < processCount; i++) {
+//             if (processes[i]->state != TERMINATED) {
+//                 allTerminated = 0;
+//                 break;
+//             }
+//         }
+        
+//         if (allTerminated) {
+//             printf("All processes terminated. Simulation complete.\n");
+//             break;
+//         }
+        
+//         // Increment the clock cycle
+//         currentCycle++;
+//     }
+    
+//     if (currentCycle >= maxCycles) {
+//         printf("Maximum cycle count reached. Simulation stopped.\n");
+//     }
+// }
+
+// // FCFS scheduler
+// void fcfsScheduler() {
+//     // Implementation of FCFS scheduler would go here
+//     printf("FCFS scheduler not implemented in this version.\n");
+// }
+
+// // Round Robin scheduler
+// void rrScheduler(int quantum) {
+//     // Implementation of Round Robin scheduler would go here
+//     printf("Round Robin scheduler not implemented in this version.\n");
+// }
+
+// // Main function
+// int main() {
+//     int choice;
+//     printf("Choose scheduler:\n");
+//     printf("1. FCFS\n");
+//     printf("2. Round Robin\n");
+//     printf("3. Multilevel Feedback Queue\n");
+//     printf("Enter choice: ");
+//     scanf("%d", &choice);
+    
+//     switch(choice) {
+//         case 1:
+//             fcfsScheduler();
+//             break;
+//         case 2:
+//             {
+//                 int quantum;
+//                 printf("Enter quantum for Round Robin: ");
+//                 scanf("%d", &quantum);
+//                 rrScheduler(quantum);
+//             }
+//             break;
+//         case 3:
+//             runMlfqSimulation();
+//             break;
+//         default:
+//             printf("Invalid choice\n");
+//     }
+    
+//     return 0;
+// }

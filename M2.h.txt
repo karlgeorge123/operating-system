@@ -1,0 +1,95 @@
+#ifndef M2_H
+#define M2_H
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdbool.h>
+#include <ctype.h>
+#include <unistd.h>
+#include <limits.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <linux/limits.h>
+
+#define MEMORY_SIZE 60
+#define MAX_PROCESSES 6
+#define MAX_INSTR_PER_PROC 20
+#define MAX_QUEUE 10
+#define VARS_PER_PROC 3
+#define PCB_SIZE 5
+#define MUTEX_COUNT 3
+
+// MemoryWord struct
+typedef struct {
+    char variableName[20];
+    char variableValue[50];
+} MemoryWord;
+
+extern MemoryWord memory[MEMORY_SIZE];
+
+// PCB struct
+typedef struct {
+    int pid;
+    char state[12];
+    int priority;
+    int pc;
+    int memStart;
+    int memEnd;
+    int arrivalTime;
+    bool created;
+    int latestLevel;
+    int hasArrived;
+} PCB;
+
+extern PCB processTable[MAX_PROCESSES];
+extern int processCount;
+
+// Mutex struct
+typedef struct {
+    char name[20];
+    bool locked;
+    int ownerPid;
+    int queue[MAX_QUEUE];
+    int front;
+    int rear;
+} Mutex;
+
+extern Mutex mutexes[MUTEX_COUNT];
+
+// External variables
+extern int choice;
+extern int quantum;
+extern int current_clock_cycles;
+extern bool stop;
+extern int rqFront, rqRear;
+extern int rqFront2, rqRear2;
+extern int rqFront3, rqRear3;
+extern int rqFront4, rqRear4;
+extern int bqFront, bqRear;
+extern int readyQueue[MAX_QUEUE];
+extern int readyQueue2[MAX_QUEUE];
+extern int readyQueue3[MAX_QUEUE];
+extern int readyQueue4[MAX_QUEUE];
+extern int blockedQueue[MAX_QUEUE];
+
+// Function prototypes
+void initializeMemory(void);
+void initializeMutexes(void);
+void addFileToProjectDirectory(const char *source, const char *dest);
+void loadProgram(const char *filepath, int arrival);
+void firstComeFirstServe(void);
+void roundRobin(int quantum);
+void multilevelFeedback(void);
+void startSimulation(void);
+int findVariable(int start, int end, const char *name);
+void displayMemory(void);
+void displayMutex(void);
+void processList(void);
+void overviewSection(void);
+void QueueSection(void);
+void executeInstruction(int pid);
+void semWait(int pid, const char *resource);
+void semSignal(int pid, const char *resource);
+
+#endif
